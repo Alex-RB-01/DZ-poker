@@ -226,6 +226,22 @@ void main() {
       expect(g2.toAct, g.toAct);
       expect(g2.blinds.bb, g.blinds.bb);
     });
+
+    test('acted 字段必须序列化还原（否则下注轮中途重建快照会卡死）', () {
+      final g = GameState(config: GameConfig(startingChips: 1000));
+      g.newGame([PlayerSeed('A'), PlayerSeed('B'), PlayerSeed('C')]);
+      g.startHand();
+      // 3 人局：第一手 button=2，SB=0，BB=1，toAct=2（button 位先行动）
+      // 让 toAct 位的玩家行动，制造 acted=true 的状态
+      final actSeat = g.toAct;
+      g.act(actSeat, const PokerAction('call'));
+      // 此时 actSeat 已 acted=true；序列化往返后必须保留
+      final map = g.toMap();
+      final g2 = GameState.fromMap(map);
+      expect(g2.players[actSeat].acted, isTrue,
+          reason: 'acted 字段必须在快照中保留，否则已行动玩家被误判为待行动，下注轮卡死');
+      expect(g2.toAct, g.toAct);
+    });
   });
 
   group('淘汰与比赛结束', () {

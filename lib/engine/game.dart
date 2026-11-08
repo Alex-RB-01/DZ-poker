@@ -701,6 +701,7 @@ class GameState {
             'folded': p.folded,
             'allIn': p.allIn,
             'out': p.out,
+            'acted': p.acted,
             'hasCards': p.hasCards,
             'revealed': p.revealed,
             'hole': p.hasCards && (p.revealed || p.seat == forSeat)
@@ -765,6 +766,7 @@ class GameState {
           ps.folded = p['folded'] as bool;
           ps.allIn = p['allIn'] as bool;
           ps.out = p['out'] as bool;
+          ps.acted = (p['acted'] as bool?) ?? false;
           ps.hasCards = p['hasCards'] as bool;
           ps.revealed = p['revealed'] as bool;
           final hole = p['hole'];
