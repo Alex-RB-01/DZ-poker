@@ -42,6 +42,9 @@ class GameController extends ChangeNotifier {
   Map<int, String> get peerBySeat =>
       _seatByPeer.map((k, v) => MapEntry(v, k));
 
+  // 昵称 -> 座位（开局时建立，供客人断线重连后按昵称恢复座位映射）
+  final Map<String, int> _seatByName = {};
+
   int _aiTicket = 0;
   Timer? _blindTimer;
   int _minutesAtLevel = 0;
@@ -132,12 +135,15 @@ class GameController extends ChangeNotifier {
     if (hs == null) return;
     final roster = <PlayerSeed>[PlayerSeed(myName, gender: myGender)];
     avatarsBySeat[0] = myAvatarB64 ?? '';
+    _seatByName.clear();
+    _seatByName[myName] = 0;
     var seat = 1;
     for (final entry in hs.pendingClients.entries) {
       if (roster.length >= 10) break;
       roster.add(PlayerSeed(entry.value,
           gender: hs.pendingGenders[entry.key] ?? 'male'));
       _seatByPeer[entry.key] = seat;
+      _seatByName[entry.value] = seat;
       avatarsBySeat[seat] = _pendingAvatars[entry.key] ?? '';
       seat++;
     }
@@ -165,6 +171,7 @@ class GameController extends ChangeNotifier {
   void _onPeerDisconnected(String peerId) {
     _pendingAvatars.remove(peerId);
     final seat = _seatByPeer.remove(peerId);
+    // 掉线自动弃牌（避免牌局卡在等待该玩家），但昵称->座位映射保留，供重连后恢复。
     if (seat != null && !g.gameOver && !g.handOver) {
       g.forceFold(seat);
       _afterChange();
@@ -174,8 +181,8 @@ class GameController extends ChangeNotifier {
   void _onHostMessage(String peerId, Map<String, dynamic> msg) {
     switch (msg['t']) {
       case 'hello':
-        hostSession?.pendingClients[peerId] =
-            (msg['name'] ?? '玩家').toString();
+        final name = (msg['name'] ?? '玩家').toString();
+        hostSession?.pendingClients[peerId] = name;
         hostSession?.setPendingGender(
             peerId, (msg['gender'] ?? 'male').toString());
         final av = msg['avatar'];
@@ -183,6 +190,29 @@ class GameController extends ChangeNotifier {
           _pendingAvatars[peerId] = av;
         } else {
           _pendingAvatars.remove(peerId);
+        }
+        // 游戏已开始（有手牌）时，若该昵称对应一个已存在的座位，说明是断线重连，
+        // 恢复 peerId -> 座位 映射并补发 seat/snap，否则该客人永远无法操作。
+        if (g.handNumber > 0 && !g.gameOver) {
+          final seat = _seatByName[name];
+          if (seat != null && seat != 0) {
+            _seatByPeer[peerId] = seat;
+            final hs = hostSession;
+            if (hs != null) {
+              hs.sendTo(peerId, {'t': 'seat', 'seat': seat});
+              hs.sendTo(peerId, {
+                't': 'avatars',
+                'bySeat': {
+                  for (final e in avatarsBySeat.entries)
+                    if (e.value.isNotEmpty) '${e.key}': e.value,
+                },
+              });
+              hs.sendTo(peerId, {
+                't': 'snap',
+                'state': g.toMap(forSeat: seat),
+              });
+            }
+          }
         }
         _safeNotify();
       case 'next':

@@ -46,6 +46,16 @@ class LanTransport {
   static const int udpPort = 4790;
   static const String multicastGroup = '239.255.255.250';
 
+  /// 单条消息缓冲上限（超出视为异常，断开该连接）
+  static const int _maxBufBytes = 4 * 1024 * 1024;
+
+  /// 心跳间隔：周期性 ping，若一个周期内未收到任何数据即判定半开连接已死并清理。
+  static const Duration heartbeatInterval = Duration(seconds: 5);
+
+  /// 心跳消息类型（应用层，与业务 JSON 消息同通道，靠 't' 字段区分）
+  static const String heartbeatPing = '{"t":"__ping__"}';
+  static const String heartbeatPong = '{"t":"__pong__"}';
+
   final bool isHost;
   final String deviceName;
 
@@ -167,22 +177,48 @@ class LanTransport {
     _peersById[id] = peer;
     connectedIds.add(id);
     _peers.add(PeerEvent(id, name, true));
+    // 开启 TCP_NODELAY：避免小包被 Nagle 算法延迟，减少「操作已点但对方迟迟收不到」的卡顿。
+    // 半开连接（锁屏/切后台/换网络）的探测由应用层心跳负责（见 startHeartbeat），
+    // 因为系统 TCP keepalive 默认周期长达 2 小时，且跨平台参数不一致。
+    try {
+      socket.setOption(SocketOption.tcpNoDelay, true);
+    } catch (_) {}
     socket.listen(
       (bytes) => _onSocketData(id, bytes),
       onDone: () => _dropPeer(id),
       onError: (_) => _dropPeer(id),
     );
+    // 应用层心跳：周期性 ping，对端超时无响应则判定连接已死并清理。
+    peer.startHeartbeat(() => _dropPeer(id));
   }
 
   void _onSocketData(String id, List<int> bytes) {
+    final peer = _peersById[id];
+    if (peer == null) return;
+    peer.noteAlive(); // 收到任意数据即视为连接存活
     _buf[id] ??= <int>[];
     _buf[id]!.addAll(bytes);
+    // 超大缓冲保护：若一条消息异常巨大（如异常数据轰炸），丢弃该连接缓冲，防内存泄漏
+    if (_buf[id]!.length > _maxBufBytes) {
+      _buf.remove(id);
+      _dropPeer(id);
+      return;
+    }
     while (true) {
       final idx = _indexOfNewline(_buf[id]!);
       if (idx < 0) break;
       final line = utf8.decode(_buf[id]!.sublist(0, idx));
       _buf[id]!.removeRange(0, idx + 1);
-      if (line.isNotEmpty) _messages.add(IncomingMessage(id, line));
+      if (line.isEmpty) continue;
+      // 心跳：收到 ping 回 pong；收到 pong 无需外传
+      if (line == heartbeatPing) {
+        try {
+          peer.socket.write('$heartbeatPong\n');
+        } catch (_) {}
+        continue;
+      }
+      if (line == heartbeatPong) continue;
+      _messages.add(IncomingMessage(id, line));
     }
   }
 
@@ -196,9 +232,7 @@ class LanTransport {
   void _dropPeer(String id) {
     final peer = _peersById.remove(id);
     if (peer != null) {
-      try {
-        peer.socket.destroy();
-      } catch (_) {}
+      peer.dispose(); // 取消心跳 + 销毁 socket
     }
     connectedIds.remove(id);
     _buf.remove(id);
@@ -229,9 +263,7 @@ class LanTransport {
     // 必须先快照再遍历：socket.destroy() 会同步触发 onDone -> _dropPeer -> 修改 _peersById，
     // 若直接遍历 _peersById.values 会抛 ConcurrentModificationError（已在 CI 集成测试收尾阶段复现）
     for (final p in _peersById.values.toList()) {
-      try {
-        p.socket.destroy();
-      } catch (_) {}
+      p.dispose();
     }
     _peersById.clear();
     connectedIds.clear();
@@ -252,10 +284,56 @@ class _TcpPeer {
   final Socket socket;
   String name;
   _TcpPeer(this.id, this.socket, this.name);
+
+  bool _dead = false;
+  Timer? _hbTimer;
+  bool _awaitingPong = false;
+
   void send(String data) {
+    if (_dead) return;
     try {
       socket.write('$data\n');
+    } catch (_) {
+      _markDead();
+    }
+  }
+
+  void startHeartbeat(void Function() onDead) {
+    _hbTimer?.cancel();
+    _hbTimer = Timer.periodic(LanTransport.heartbeatInterval, (_) {
+      if (_dead) return;
+      // 上次 ping 未收到任何数据（pong 或任意业务消息）→ 判定半开连接已死
+      if (_awaitingPong) {
+        _markDead();
+        onDead();
+        return;
+      }
+      _awaitingPong = true;
+      try {
+        socket.write('${LanTransport.heartbeatPing}\n');
+      } catch (_) {
+        _markDead();
+        onDead();
+      }
+    });
+  }
+
+  /// 收到任意数据即视为存活（重置 pong 等待）
+  void noteAlive() {
+    _awaitingPong = false;
+  }
+
+  void _markDead() {
+    _dead = true;
+    _hbTimer?.cancel();
+    try {
+      socket.destroy();
     } catch (_) {}
+  }
+
+  void dispose() {
+    _hbTimer?.cancel();
+    _markDead();
   }
 }
 
