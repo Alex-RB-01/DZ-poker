@@ -99,8 +99,9 @@ jobs:
         run: flutter analyze || true
 
       # 联机全链路测试必须通过（客户端下注→房主执行→快照回传），失败则不出包
+      # 网络测试均绑定 tcpPort=4789，并发运行会端口冲突导致误报失败，故串行执行
       - name: 运行测试（联机链路 + 引擎，阻断式）
-        run: flutter test
+        run: flutter test --concurrency=1
 
       - name: 构建 Release APK
         run: flutter build apk --release
