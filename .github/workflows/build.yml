@@ -28,6 +28,8 @@ jobs:
         uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
+          # 固定版本，避免 stable 渠道漂移导致 android 构建不兼容（本地验证用 3.47.8）
+          flutter-version: '3.47.8'
           cache: true
 
       - name: 关闭分析上报
